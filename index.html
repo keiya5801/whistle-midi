@@ -67,6 +67,8 @@ section.tab[hidden]{display:none}
 .chip{border:0;border-radius:10px;padding:5px 9px;background:var(--bg);cursor:pointer;font-weight:700;min-height:36px;box-shadow:inset 0 0 0 1px var(--line)}
 .chip small{font-weight:500;color:var(--mute);margin-left:3px;font-size:13px}
 .chip.on{background:var(--acc);color:#fff}.chip.on small{color:#fff}
+.chip.fx{box-shadow:inset 0 0 0 2px var(--acc2)}
+.keybar{display:flex;flex-wrap:wrap;gap:6px 16px;align-items:flex-end;background:var(--bg);border-radius:14px;padding:10px 12px;margin-bottom:14px}
 .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px 18px}
 label.f{display:flex;flex-direction:column;gap:4px;font-size:14px;color:var(--mute)}
 label.f span b{color:var(--ink)}
@@ -138,6 +140,11 @@ details summary{cursor:pointer;font-weight:700;min-height:40px;display:flex;alig
  <div class="card" id="result" hidden>
   <h2>解析結果</h2>
   <div class="stats" id="stats"></div>
+  <div class="keybar">
+   <label class="f" style="flex:1 1 220px"><span>調</span><select id="keyMode"></select></label>
+   <label class="ck"><input type="checkbox" id="fitKey" checked>調に自動で合わせる（調から外れた音を補正）</label>
+   <span class="hint" id="fixInfo"></span>
+  </div>
   <div class="rollWrap" id="rollWrap"><canvas id="roll"></canvas><div id="rollHead"></div></div>
   <div class="tool">
    <span class="sel" id="selInfo">音をタップすると選んで直せます</span>
@@ -170,7 +177,6 @@ details summary{cursor:pointer;font-weight:700;min-height:40px;display:flex;alig
     <label class="f"><span>テンポ（BPM）</span><span class="row" style="gap:6px"><input type="number" id="bpm" min="30" max="300" value="120" style="width:96px"><button class="btn" id="bpmEst">推定</button></span></label>
     <label class="f"><span>MIDIに書く音色（GM）</span><select id="gm"></select></label>
     <label class="ck"><input type="checkbox" id="autoTune" checked>自動チューニング（音程のずれを補正）</label>
-    <label class="ck"><input type="checkbox" id="snapKey">推定した調の音に寄せる</label>
     <label class="ck"><input type="checkbox" id="trim" checked>最初の無音を詰める</label>
    </div>
   </details>
@@ -423,15 +429,21 @@ function estimateKey(notes) {
   const h = new Array(12).fill(0); notes.forEach(n => h[pc(n.pitch)] += n.end - n.start);
   if (!notes.length) return null;
   const corr = (x, y) => { const mx = x.reduce((a, b) => a + b) / 12, my = y.reduce((a, b) => a + b) / 12; let s = 0, sx = 0, sy = 0; for (let i = 0; i < 12; i++) { s += (x[i] - mx) * (y[i] - my); sx += (x[i] - mx) ** 2; sy += (y[i] - my) ** 2; } return s / Math.sqrt(sx * sy + 1e-12); };
+  // メロディは主音で終わる（始まる）ことが多いので、平行調の取り違えを減らすために少し加点する
+  const last = pc(notes[notes.length - 1].pitch), first = pc(notes[0].pitch);
   let best = null;
   for (let t = 0; t < 12; t++) for (const minor of [false, true]) {
     const prof = (minor ? KMIN : KMAJ).map((_, i) => (minor ? KMIN : KMAJ)[(i - t + 12) % 12]);
-    const r = corr(h, prof);
+    const r = corr(h, prof) + (last === t ? 0.08 : 0) + (first === t ? 0.04 : 0);
     if (!best || r > best.r) best = { tonic: t, minor, r };
   }
-  best.scale = (best.minor ? [0, 2, 3, 5, 7, 8, 10] : [0, 2, 4, 5, 7, 9, 11]).map(i => (i + best.tonic) % 12);
-  best.label = (best.minor ? KEY_MIN[best.tonic] + '短調' : KEY_MAJ[best.tonic] + '長調') + '（' + EN[best.tonic].replace('♯', '#') + (best.minor ? 'm' : '') + '）';
-  return best;
+  return Object.assign(makeKey(best.tonic, best.minor), { r: best.r });
+}
+// 調の音階。短調は自然短音階＋導音（和声的短音階の第7音）も「調の音」とみなす
+function makeKey(tonic, minor) {
+  const steps = minor ? [0, 2, 3, 5, 7, 8, 10, 11] : [0, 2, 4, 5, 7, 9, 11];
+  const sym = minor ? ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'G#', 'A', 'Bb', 'B'][tonic] + 'm' : ['C', 'Db', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'][tonic];
+  return { tonic, minor, scale: steps.map(i => (i + tonic) % 12), label: (minor ? KEY_MIN[tonic] + '短調' : KEY_MAJ[tonic] + '長調') + '（' + sym + '）', id: tonic + ':' + (minor ? 1 : 0) };
 }
 
 // テンポ推定：音の出だしが8分音符のグリッドに最もよく乗るBPM
@@ -453,12 +465,14 @@ function buildOutput(notes, P, key) {
   if (!notes.length) return { notes: [], offset: 0, dur: 0 };
   const off = P.trim ? notes[0].start : 0;
   let out = notes.map(n => {
-    let p = n.pitch;
-    if (P.snapKey && key && !n.locked && !key.scale.includes(pc(p))) {
-      const up = key.scale.includes(pc(p + 1)), dn = key.scale.includes(pc(p - 1));
-      p = up && dn ? (n.raw >= p ? p + 1 : p - 1) : up ? p + 1 : p - 1;
+    let p = n.pitch, fixed = false;
+    if (P.fitKey && key && !n.locked && !key.scale.includes(pc(p))) {
+      // 調の音のうち、実際に吹いた高さ（raw）にいちばん近いものへ
+      let bd = 1e9, bp = p;
+      for (let c = p - 2; c <= p + 2; c++) if (key.scale.includes(pc(c)) && Math.abs(c - n.raw) < bd) { bd = Math.abs(c - n.raw); bp = c; }
+      fixed = bp !== p; p = bp;
     }
-    return { id: n.id, midi: clamp(p + 12 * P.octave, 0, 127), vel: n.vel, start: n.start - off, end: n.end - off, ch: 0 };
+    return { id: n.id, midi: clamp(p + 12 * P.octave, 0, 127), vel: n.vel, start: n.start - off, end: n.end - off, ch: 0, fixed, from: n.pitch + 12 * P.octave };
   });
   if (P.quant > 0) {
     const g = 60 / P.bpm * P.quant;
@@ -911,7 +925,15 @@ $('#audioFile').onchange = e => { loadAudioFile(e.target.files[0]); e.target.val
 setupDrop($('#audioDrop'), f => loadAudioFile(f));
 
 /* ========== 解析と表示 ========== */
-const P = () => ({ sens: +$('#sens').value, minNote: +$('#minNote').value, autoTune: $('#autoTune').checked, octave: +$('#octave').value, quant: +$('#quant').value, bpm: clamp(+$('#bpm').value || 120, 30, 300), snapKey: $('#snapKey').checked, trim: $('#trim').checked, gm: +$('#gm').value });
+// 調の選択肢：自動（推定）＋ 24 調
+$('#keyMode').innerHTML = '<option value="auto">自動で推定</option>' + [0, 1].map(mi => Array.from({ length: 12 }, (_, t) => { const k = makeKey(t, !!mi); return '<option value="' + k.id + '">' + k.label + '</option>'; }).join('')).join('');
+function chooseKey(p) {
+  const opt = $('#keyMode').options[0];
+  opt.textContent = A.estKey ? '自動で推定：' + A.estKey.label : '自動で推定';
+  if (p.keyMode === 'auto') return A.estKey;
+  const [t, mi] = p.keyMode.split(':').map(Number); return makeKey(t, !!mi);
+}
+const P = () => ({ sens: +$('#sens').value, minNote: +$('#minNote').value, autoTune: $('#autoTune').checked, octave: +$('#octave').value, quant: +$('#quant').value, bpm: clamp(+$('#bpm').value || 120, 30, 300), fitKey: $('#fitKey').checked, keyMode: $('#keyMode').value, trim: $('#trim').checked, gm: +$('#gm').value });
 async function runAnalysis(x, sr, name) {
   seqA.stop();
   const pr = $('#prog'); pr.style.display = 'block';
@@ -926,33 +948,36 @@ async function runAnalysis(x, sr, name) {
 }
 function retranscribe() {
   if (!A.feat) return;
-  A.res = transcribe(A.feat, P()); A.notes = A.res.notes; A.key = estimateKey(A.notes); A.sel = null;
+  A.res = transcribe(A.feat, P()); A.notes = A.res.notes; A.estKey = estimateKey(A.notes); A.sel = null;
   rebuild();
 }
 function rebuild() {
   if (!A.res) return;
   const p = P();
+  A.key = chooseKey(p);
   A.out = buildOutput(A.notes, p, A.key);
+  const nfix = A.out.notes.filter(n => n.fixed).length;
+  $('#fixInfo').textContent = p.fitKey && A.key ? (nfix ? '調から外れた ' + nfix + ' 音を補正しました（紫の枠）' : '調から外れた音はありませんでした') : '';
   const ns = A.out.notes;
   const lo = ns.length ? Math.min(...ns.map(n => n.midi)) : 0, hi = ns.length ? Math.max(...ns.map(n => n.midi)) : 0;
   const cents = Math.round(A.res.tune * 100);
   const st = [
     ['音の数', ns.length + ' 個'],
-    ['推定した調', A.key ? A.key.label : '—'],
+    [p.keyMode === 'auto' ? '推定した調' : '指定した調', A.key ? A.key.label : '—'],
     ['音域', ns.length ? nameEn(lo) + ' 〜 ' + nameEn(hi) : '—'],
     ['音程のずれ', p.autoTune ? (cents >= 0 ? '+' : '') + cents + ' セント' : '補正なし'],
     ['長さ', A.out.dur.toFixed(1) + ' 秒'],
   ];
   $('#stats').innerHTML = st.map(([a, b]) => '<div class="stat"><small>' + a + '</small><b></b></div>').join('');
   document.querySelectorAll('#stats b').forEach((el, i) => el.textContent = st[i][1]);
-  $('#chips').innerHTML = ns.map(n => '<button class="chip' + (n.id === A.sel ? ' on' : '') + '" data-id="' + n.id + '">' + nameJa(n.midi) + '<small>' + nameEn(n.midi) + '</small></button>').join('');
+  $('#chips').innerHTML = ns.map(n => '<button class="chip' + (n.id === A.sel ? ' on' : '') + (n.fixed ? ' fx' : '') + '" data-id="' + n.id + '"' + (n.fixed ? ' title="' + nameEn(n.from) + ' から補正"' : '') + '>' + nameJa(n.midi) + '<small>' + nameEn(n.midi) + '</small></button>').join('');
   updateSel();
   drawRoll();
   loadPreview();
 }
 $('#chips').onclick = e => { const b = e.target.closest('.chip'); if (b) selectNote(+b.dataset.id, true); };
 ['sens', 'minNote', 'autoTune'].forEach(id => $('#' + id).addEventListener('input', () => { saveParams(); retranscribe(); }));
-['octave', 'quant', 'bpm', 'snapKey', 'trim', 'gm'].forEach(id => $('#' + id).addEventListener('input', () => { saveParams(); rebuild(); }));
+['octave', 'quant', 'bpm', 'fitKey', 'keyMode', 'trim', 'gm'].forEach(id => $('#' + id).addEventListener('input', () => { saveParams(); rebuild(); }));
 $('#sens').addEventListener('input', () => $('#sensV').textContent = $('#sens').value);
 $('#minNote').addEventListener('input', () => $('#minNoteV').textContent = $('#minNote').value);
 $('#zoom').addEventListener('input', drawRoll);
@@ -1007,7 +1032,7 @@ function drawRoll() {
     g.fillStyle = css('--acc'); g.globalAlpha = sel ? 1 : 0.85;
     const rx = x(n.start), rw = Math.max(2, n.dur * pps - 1);
     g.beginPath(); g.roundRect ? g.roundRect(rx, y(n.midi) + 1, rw, rh - 2, 3) : g.rect(rx, y(n.midi) + 1, rw, rh - 2); g.fill();
-    if (sel) { g.globalAlpha = 1; g.strokeStyle = css('--ink'); g.lineWidth = 2; g.stroke(); }
+    if (sel || n.fixed) { g.globalAlpha = 1; g.strokeStyle = sel ? css('--ink') : css('--acc2'); g.lineWidth = sel ? 2 : 2.5; g.stroke(); }
     g.globalAlpha = 1;
     if (rw > 16 && rh >= 9) { g.fillStyle = '#fff'; g.font = '700 ' + Math.min(13, rh - 1) + 'px "Zen Maru Gothic",sans-serif'; g.fillText(nameJa(n.midi), rx + 3, y(n.midi) + rh / 2 + 0.5); }
   }
@@ -1167,7 +1192,7 @@ new ResizeObserver(() => { if (!$('#tab-play').hidden) drawPlayer(); else drawRo
 function saveParams() { const p = P(); store.set('params', p); }
 {
   const p = store.get('params', null);
-  if (p) { ['sens', 'minNote', 'octave', 'quant', 'bpm', 'gm'].forEach(k => { if (p[k] !== undefined) $('#' + k).value = p[k]; }); ['autoTune', 'snapKey', 'trim'].forEach(k => { if (p[k] !== undefined) $('#' + k).checked = p[k]; }); }
+  if (p) { ['sens', 'minNote', 'octave', 'quant', 'bpm', 'gm', 'keyMode'].forEach(k => { if (p[k] !== undefined) $('#' + k).value = p[k]; }); ['autoTune', 'fitKey', 'trim'].forEach(k => { if (p[k] !== undefined) $('#' + k).checked = p[k]; }); }
   $('#sensV').textContent = $('#sens').value; $('#minNoteV').textContent = $('#minNote').value;
   $('#vol').value = store.get('vol', 0.8); $('#rev').value = store.get('rev', 0.22);
   $('#pvInst').value = store.get('pvInst', 'piano'); $('#pvMode').value = store.get('pvMode', 'midi');
@@ -1228,7 +1253,7 @@ if (location.hash.startsWith('#selftest')) (async () => {
     pass = pass && ok && onErr < 0.05;
     if (sr === 48000) {
       const key = estimateKey(R.notes); log('  key: ' + key.label);
-      const o = buildOutput(R.notes, { octave: -1, quant: 0.5, bpm: 150, snapKey: false, trim: true }, key);
+      const o = buildOutput(R.notes, { octave: -1, quant: 0.5, bpm: 150, fitKey: false, trim: true }, key);
       const bytes = writeMidi(o.notes, { bpm: 150, program: 0, name: 'テスト' });
       const s = parseMidi(bytes.buffer);
       const rt = s.notes.length === o.notes.length && s.notes.every((n, i) => n.midi === o.notes[i].midi && Math.abs(n.start - o.notes[i].start) < 0.002 && Math.abs(n.dur - o.notes[i].dur) < 0.002);
@@ -1237,6 +1262,16 @@ if (location.hash.startsWith('#selftest')) (async () => {
       pass = pass && rt;
     }
   }
+  // 調の推定と自動補正
+  const mk = (ps, raws) => ps.map((p, i) => ({ id: i + 1, pitch: p, raw: raws && raws[i] !== undefined ? raws[i] : p, start: i * 0.4, end: i * 0.4 + 0.35, vel: 90 }));
+  const kC = estimateKey(mk([72, 74, 76, 77, 79, 77, 76, 74, 72, 76, 79, 84, 79, 76, 72]));
+  const kAm = estimateKey(mk([69, 71, 72, 74, 76, 74, 72, 71, 69, 72, 76, 81, 80, 81, 76, 72, 71, 69]));
+  const kG = estimateKey(mk([79, 81, 83, 84, 86, 84, 83, 81, 79, 78, 79, 83, 86, 79]));
+  log('key C=' + kC.label + ' Am=' + kAm.label + ' G=' + kG.label);
+  const fit = buildOutput(mk([72, 74, 75, 77, 79, 80, 79, 72], [72, 74, 75.4, 77, 79, 79.6, 79, 72]), { octave: 0, quant: 0, bpm: 120, fitKey: true, trim: true }, makeKey(0, false));
+  const fitStr = fit.notes.map(n => n.midi).join(), fitOk = fitStr === '72,74,76,77,79,79,79,72' && fit.notes.filter(n => n.fixed).length === 2;
+  log('fitKey C major: ' + fitStr + ' fixed=' + fit.notes.filter(n => n.fixed).length + ' ' + (fitOk ? 'OK' : 'NG'));
+  pass = pass && fitOk && kC.id === '0:0' && kAm.id === '9:1' && kG.id === '7:0';
   log(pass ? 'ALL PASS' : 'FAIL'); document.title = pass ? 'PASS' : 'FAIL';
   const demo = synth(48000, ev, 30, 0.003);
   await runAnalysis(demo.x, 48000, 'テスト');
