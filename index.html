@@ -113,6 +113,11 @@ details summary{cursor:pointer;font-weight:700;min-height:40px;display:flex;alig
    <div class="live">
     <div class="readout"><div id="liveNote">—</div><div><div id="liveSub">ボタンを押して口笛を吹いてください</div><div class="time" id="recTime">0:00</div></div></div>
     <div class="meter"><i id="meter"></i></div>
+    <div class="row" style="margin-top:8px;gap:8px">
+     <select id="micSel" aria-label="入力デバイス" style="flex:1 1 200px"><option value="">標準の入力デバイス</option></select>
+     <select id="chSel" aria-label="入力チャンネル" style="flex:0 1 auto"><option value="auto">チャンネル：自動</option><option value="0">入力1だけ</option><option value="1">入力2だけ</option><option value="mix">入力1＋2</option></select>
+    </div>
+    <div class="time" id="chLv" style="margin-top:4px">入力レベル：—</div>
     <canvas id="liveCv"></canvas>
    </div>
   </div>
@@ -751,7 +756,8 @@ async function openMic() {
   recSay('マイクの許可を待っています…');
   let stream;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    const dev = $('#micSel').value;
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: dev ? { exact: dev } : undefined, channelCount: { ideal: 2 }, echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
   } catch (e) {
     if (e.name === 'NotAllowedError' || e.name === 'SecurityError') {
       recFail('マイクの使用が許可されていません。' + (IS_IOS ? 'アドレスバーの「ぁあ」（または「…」）→ Webサイトの設定 → マイク を「許可」にし、iPhone の「設定」→ Safari（Chrome）→ マイク も確認してから、ページを再読み込みしてください。' : 'アドレスバー左の鍵マーク → 権限 → マイク を「許可」にして、ページを再読み込みしてください。'));
@@ -761,20 +767,30 @@ async function openMic() {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true }); // 細かい指定が通らない端末はおまかせで
   }
   REC.stream = stream;
+  refreshDevices();
+  const tr0 = stream.getAudioTracks()[0];
+  REC.devLabel = tr0 ? tr0.label : '';
   // 録音用の AudioContext はマイクを開いた「後」に新しく作る（iPhone では先に作ったものが無音になることがある）
   const C = window.AudioContext || window.webkitAudioContext, rc = REC.ctx = new C();
   if (rc.state !== 'running') { try { await rc.resume(); } catch (e) {} }
   REC.src = rc.createMediaStreamSource(stream);
-  REC.proc = rc.createScriptProcessor(4096, 1, 1); REC.chunks = []; REC.peak = 0;
+  // 入力1・入力2 を別々に受け取る（オーディオインターフェースで マイクが入力2 にあっても拾えるように）
+  REC.proc = rc.createScriptProcessor(4096, 2, 1);
+  REC.proc.channelCount = 2; REC.proc.channelCountMode = 'explicit'; REC.proc.channelInterpretation = 'discrete';
+  REC.chunks = [[], []]; REC.peak = 0; REC.pk = [0, 0]; REC.en = [0, 0]; REC.lv = [0, 0]; REC.last = [null, null];
   REC.proc.onaudioprocess = e => {
     if (!REC.on) return;
-    const d = new Float32Array(e.inputBuffer.getChannelData(0));
-    for (let i = 0; i < d.length; i += 8) { const a = Math.abs(d[i]); if (a > REC.peak) REC.peak = a; }
-    REC.chunks.push(d);
+    const nc = Math.min(2, e.inputBuffer.numberOfChannels);
+    for (let ch = 0; ch < 2; ch++) {
+      const d = ch < nc ? new Float32Array(e.inputBuffer.getChannelData(ch)) : new Float32Array(e.inputBuffer.length);
+      let sq = 0, pk = 0; for (let i = 0; i < d.length; i++) { const a = d[i]; sq += a * a; if (a > pk) pk = a; else if (-a > pk) pk = -a; }
+      REC.en[ch] += sq; REC.pk[ch] = Math.max(REC.pk[ch], pk); REC.lv[ch] = Math.sqrt(sq / d.length);
+      REC.chunks[ch].push(d); REC.last[ch] = d;
+    }
+    REC.peak = Math.max(REC.pk[0], REC.pk[1]);
   };
   REC.mute = rc.createGain(); REC.mute.gain.value = 0;
   REC.src.connect(REC.proc); REC.proc.connect(REC.mute); REC.mute.connect(rc.destination);
-  REC.an = rc.createAnalyser(); REC.an.fftSize = 2048; REC.src.connect(REC.an);
   // 予備として MediaRecorder でも同時に録る（Web Audio 側で音が取れなかったときに使う）
   REC.mr = null; REC.mrChunks = [];
   if (window.MediaRecorder) { try { const mr = new MediaRecorder(stream); mr.ondataavailable = e => { if (e.data && e.data.size) REC.mrChunks.push(e.data); }; mr.start(500); REC.mr = mr; } catch (e) {} }
@@ -787,7 +803,7 @@ async function stopRec() {
   if (!REC.on) return;
   REC.on = false; cancelAnimationFrame(REC.raf);
   const sr = REC.ctx ? REC.ctx.sampleRate : 48000, chunks = REC.chunks, peak = REC.peak, mr = REC.mr;
-  REC.chunks = [];
+  REC.chunks = [[], []];
   let blob = null;
   if (mr && mr.state !== 'inactive') {
     blob = await new Promise(res => {
@@ -797,16 +813,18 @@ async function stopRec() {
     });
   }
   cleanupRec();
-  const len = chunks.reduce((a, c) => a + c.length, 0);
+  const mode = chanMode(), len = chunks[0].reduce((a, c) => a + c.length, 0);
   if (len >= sr * 0.3 && peak > 1e-6) {
-    const x = new Float32Array(len); let o = 0; chunks.forEach(c => { x.set(c, o); o += c.length; });
+    const x = new Float32Array(len);
+    for (const ch of mode === 'mix' ? [0, 1] : [mode]) { let o = 0; chunks[ch].forEach(c => { for (let i = 0; i < c.length; i++) x[o + i] += mode === 'mix' ? c[i] / 2 : c[i]; o += c.length; }); }
+    if ($('#chSel').value === 'auto' && mode === 1) toast('入力2 の音を使いました');
     runAnalysis(x, sr, '録音 ' + stamp()); return;
   }
   if (blob && blob.size > 500) {
     recSay('録音データを読み込んでいます…');
     try { const { x, sr: s2 } = await decodeMono(await blob.arrayBuffer()); if (x.length > s2 * 0.3) { runAnalysis(x, s2, '録音 ' + stamp()); return; } } catch (e) {}
   }
-  recSay(len < sr * 0.3 && !blob ? '短すぎました。もう一度どうぞ' : 'マイクから音が届いていませんでした。ほかのアプリ（通話・録音アプリなど）がマイクを使っていないか、Bluetooth イヤホンがつながっていないか確認して、ページを再読み込みしてください。');
+  recSay(len < sr * 0.3 && !blob ? '短すぎました。もう一度どうぞ' : NO_SOUND);
 }
 $('#recBtn').onclick = () => REC.on ? stopRec() : startRec();
 // 録音中に音声処理が止まったら、どこかをタップすると再開する
@@ -814,14 +832,36 @@ document.addEventListener('pointerdown', () => { if (REC.on && REC.ctx && REC.ct
 if (!micUsable()) recSay('このブラウザではマイクが使えません。' + OPEN_HINT);
 else if (IN_APP) recSay('アプリ内ブラウザではマイクが使えないことがあります。うまくいかないときは Safari / Chrome で開いてください。');
 
+const NO_SOUND = 'マイクから音が届いていません。上の欄で入力デバイス（オーディオインターフェース）を選び直してください。インターフェースの場合は、ゲインやファンタム電源（+48V）、DAW など他のソフトがインターフェースを占有していないか（Windows：サウンド設定 → 録音デバイスのプロパティ → 詳細 →「アプリケーションによりこのデバイスを排他的に制御できるようにする」のチェックを外す）も確認してください。';
+// 使う入力チャンネル：自動なら これまでで音が大きい方
+function chanMode() { const v = $('#chSel').value; if (v === 'mix') return 'mix'; if (v === '0' || v === '1') return +v; return REC.en && REC.en[1] > REC.en[0] * 1.5 ? 1 : 0; }
+async function refreshDevices() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+  try {
+    const list = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput' && d.deviceId !== 'default' && d.deviceId !== 'communications');
+    const sel = $('#micSel'), cur = sel.value || store.get('mic', '');
+    sel.innerHTML = '<option value="">標準の入力デバイス</option>';
+    list.forEach((d, i) => { const o = document.createElement('option'); o.value = d.deviceId; o.textContent = d.label || ('入力デバイス ' + (i + 1)); sel.appendChild(o); });
+    if ([...sel.options].some(o => o.value === cur)) sel.value = cur;
+  } catch (e) {}
+}
+refreshDevices();
+if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) navigator.mediaDevices.addEventListener('devicechange', refreshDevices);
+$('#micSel').onchange = () => { store.set('mic', $('#micSel').value); if (REC.on) { cleanupRec(); startRec(); } };
+$('#chSel').value = store.get('ch', 'auto');
+$('#chSel').onchange = () => store.set('ch', $('#chSel').value);
+const dbTxt = v => v > 1e-6 ? Math.round(20 * Math.log10(v)) + ' dB' : '無音';
+
 function liveLoop() {
-  const c = REC.ctx, an = REC.an, N = an.fftSize, buf = new Float32Array(N);
+  const c = REC.ctx, N = 2048, buf = new Float32Array(N);
   if (!REC.fft || REC.fft.n !== N) { REC.fft = new FFT(N); REC.re = new Float64Array(N); REC.im = new Float64Array(N); REC.win = new Float64Array(N).map((_, i) => 0.5 - 0.5 * Math.cos(2 * Math.PI * i / N)); }
   const kLo = Math.max(3, Math.floor(FMIN * N / c.sampleRate)), kHi = Math.min(N / 2 - 4, Math.ceil(FMAX * N / c.sampleRate));
   let warned = false;
   const step = () => {
     if (!REC.on) return;
-    an.getFloatTimeDomainData(buf);
+    const md = chanMode(), L0 = REC.last[0], L1 = REC.last[1];
+    if (L0) { const off = L0.length - N; for (let i = 0; i < N; i++) buf[i] = md === 'mix' ? (L0[off + i] + L1[off + i]) / 2 : (md ? L1 : L0)[off + i]; }
+    $('#chLv').textContent = '入力レベル：入力1 ' + dbTxt(REC.lv[0]) + '　入力2 ' + dbTxt(REC.lv[1]) + '　→ ' + (md === 'mix' ? '1＋2' : '入力' + (md + 1)) + ' を使用' + (REC.devLabel ? '（' + REC.devLabel + '）' : '');
     let rms = 0; for (let i = 0; i < N; i++) { rms += buf[i] * buf[i]; REC.re[i] = buf[i] * REC.win[i]; REC.im[i] = 0; }
     rms = Math.sqrt(rms / N);
     REC.fft.run(REC.re, REC.im);
@@ -834,7 +874,7 @@ function liveLoop() {
     $('#recTime').textContent = fmt(el);
     if (c.state !== 'running') recSay('音声処理が止まっています。画面のどこかをタップしてください');
     else if (ok) { const rm = Math.round(m), cents = Math.round((m - rm) * 100); $('#liveNote').textContent = nameJa(rm); recSay(nameEn(rm) + '　' + (cents >= 0 ? '+' : '') + cents + ' セント　' + Math.round(r.f) + ' Hz'); }
-    else if (el > 2.5 && REC.peak <= 1e-6 && !warned) { warned = true; recSay(REC.mr ? 'ライブ表示に音が届いていません。録音は続けているので、吹き終わったら停止を押してください。' : 'マイクから音が届いていません。ページを再読み込みしてもう一度試してください。'); }
+    else if (el > 2.5 && REC.peak <= 1e-6 && !warned) { warned = true; recSay(NO_SOUND); }
     drawLive(el);
     if (el > 300) { stopRec(); toast('5分で自動的に止めました'); return; }
     REC.raf = requestAnimationFrame(step);
@@ -1141,7 +1181,7 @@ if (location.hash === '#mictest') (async () => {
   const out = $('#selftest'); out.hidden = false; const log = t => out.textContent += t + '\n';
   await startRec(); log('recording=' + REC.on + ' ctx=' + (REC.ctx && REC.ctx.state) + ' mr=' + !!REC.mr);
   await new Promise(r => setTimeout(r, 4500));
-  log('peak=' + REC.peak.toFixed(3) + ' chunks=' + REC.chunks.length + ' live=' + $('#liveSub').textContent);
+  log('peak=' + REC.peak.toFixed(3) + ' en=' + REC.en.map(v => v.toFixed(1)) + ' live=' + $('#liveSub').textContent + ' | ' + $('#chLv').textContent);
   await stopRec(); await new Promise(r => setTimeout(r, 1500));
   log('notes=' + A.notes.map(n => nameEn(n.pitch)).join(' ')); document.title = 'MICDONE';
 })();
